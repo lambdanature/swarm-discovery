@@ -281,26 +281,71 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
     })
 }
 
-/// Which interface-specific sends are currently failing, and with what.
+/// A way out for multicast: one of the sockets, or all interface sockets
+/// together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SendPath {
+    /// The main IPv4 socket, which leaves the egress interface to the kernel.
+    DefaultV4,
+    /// The main IPv6 socket, which leaves the egress interface to the kernel.
+    DefaultV6,
+    /// The IPv4 socket pinned to this interface address.
+    Interface(Ipv4Addr),
+    /// Every IPv4 interface socket in one round.
+    AllInterfaces,
+}
+
+impl std::fmt::Display for SendPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendPath::DefaultV4 => write!(f, "IPv4"),
+            SendPath::DefaultV6 => write!(f, "IPv6"),
+            SendPath::Interface(addr) => write!(f, "interface {addr}"),
+            SendPath::AllInterfaces => write!(f, "any IPv4 interface"),
+        }
+    }
+}
+
+/// Which sends are currently failing, and with what.
 ///
-/// An interface that can never send multicast (e.g. a WireGuard tunnel, which
-/// has no MULTICAST flag and answers with ENOKEY) would otherwise log the same
-/// error on every round. A failure is reported once, and again only when the
-/// error changes.
+/// A path that can never send multicast (e.g. a WireGuard tunnel, which has
+/// no MULTICAST flag and answers with ENOKEY, or on macOS any multicast
+/// send from a process that Local Network privacy blocks, such as a
+/// launchd agent, which gets EHOSTUNREACH) would
+/// otherwise log the same error on every query and response. A failure is
+/// reported once, and again only when the error changes.
 #[derive(Debug, Default)]
-struct SendFailures(Mutex<HashMap<Ipv4Addr, (io::ErrorKind, Option<i32>)>>);
+struct SendFailures(Mutex<HashMap<SendPath, (io::ErrorKind, Option<i32>)>>);
 
 impl SendFailures {
     /// Records a failed send; returns true if it differs from the last one
-    /// recorded for this interface and should be logged.
-    fn failed(&self, addr: Ipv4Addr, error: &io::Error) -> bool {
+    /// recorded for this path and should be logged.
+    fn failed(&self, path: SendPath, error: &io::Error) -> bool {
         let key = (error.kind(), error.raw_os_error());
-        self.0.lock().unwrap().insert(addr, key) != Some(key)
+        self.0.lock().unwrap().insert(path, key) != Some(key)
     }
 
-    /// Records a successful send; returns true if the interface was failing.
-    fn succeeded(&self, addr: Ipv4Addr) -> bool {
-        self.0.lock().unwrap().remove(&addr).is_some()
+    /// Records a successful send; returns true if the path was failing.
+    fn succeeded(&self, path: SendPath) -> bool {
+        self.0.lock().unwrap().remove(&path).is_some()
+    }
+
+    /// Logs the outcome of a send on `path`: a failure once while it
+    /// persists, and the recovery from one.
+    fn report(&self, path: SendPath, result: Result<(), &io::Error>) {
+        match result {
+            Err(e) if self.failed(path, e) => tracing::warn!(
+                "error sending mDNS on {}: {} (not repeated while it persists)",
+                path,
+                e
+            ),
+            Err(e) => tracing::debug!("error sending mDNS on {}: {}", path, e),
+            Ok(()) => {
+                if self.succeeded(path) {
+                    tracing::info!("sending mDNS on {} works again", path);
+                }
+            }
+        }
     }
 }
 
@@ -309,7 +354,7 @@ pub struct Sockets {
     v4: Option<Arc<UdpSocket>>,
     v6: Option<Arc<UdpSocket>>,
     interface_sockets_v4: Arc<RwLock<HashMap<Ipv4Addr, Arc<UdpSocket>>>>,
-    send_failures_v4: Arc<SendFailures>,
+    send_failures: Arc<SendFailures>,
 }
 
 impl Sockets {
@@ -328,7 +373,7 @@ impl Sockets {
             }
         }
         let interface_sockets_v4 = Arc::new(RwLock::new(interface_sockets_v4));
-        let send_failures_v4 = Arc::new(SendFailures::default());
+        let send_failures = Arc::new(SendFailures::default());
 
         let sockets = match class {
             IpClass::Auto => {
@@ -336,7 +381,7 @@ impl Sockets {
                     v4: socket_v4(None).ok().map(Arc::new),
                     v6: socket_v6().ok().map(Arc::new),
                     interface_sockets_v4: interface_sockets_v4.clone(),
-                    send_failures_v4: send_failures_v4.clone(),
+                    send_failures: send_failures.clone(),
                 };
                 if socket.v4.is_none() && socket.v6.is_none() {
                     return Err(SocketError::CannotBind);
@@ -353,7 +398,7 @@ impl Sockets {
                     .then(|| socket_v6().map(Arc::new))
                     .transpose()?,
                 interface_sockets_v4: interface_sockets_v4.clone(),
-                send_failures_v4: send_failures_v4.clone(),
+                send_failures: send_failures.clone(),
             },
         };
         for addr in sockets.get_all_interface_addresses_v4() {
@@ -441,7 +486,7 @@ impl Sockets {
             drop(interfaces);
             // drop socket outside the lock
             drop(socket);
-            self.send_failures_v4.succeeded(addr);
+            self.send_failures.succeeded(SendPath::Interface(addr));
             self.leave_group_on_main_v4(addr);
             tracing::info!("Removed interface {} from multicast", addr);
 
@@ -489,9 +534,10 @@ impl Sockets {
             // If mode is Any, also send on IPv6 if available
             if matches!(mode, Mode::Any) {
                 if let Some(v6) = &self.v6 {
-                    if let Err(e) = v6.send_to(&bytes, (MDNS_IPV6, MDNS_PORT)).await {
-                        tracing::warn!("error sending mDNS on IPv6: {}", e);
-                    } else {
+                    let sent = v6.send_to(&bytes, (MDNS_IPV6, MDNS_PORT)).await;
+                    self.send_failures
+                        .report(SendPath::DefaultV6, sent.as_ref().map(|_| ()));
+                    if sent.is_ok() {
                         tracing::debug!(
                             q = msg.queries.len(),
                             an = msg.answers.len(),
@@ -504,20 +550,26 @@ impl Sockets {
             }
         } else {
             // Single interface mode or IPv6-only
-            let (socket, addr) = match mode {
-                Mode::V4 => (self.v4.as_ref().unwrap(), IpAddr::from(MDNS_IPV4)),
-                Mode::V6 => (self.v6.as_ref().unwrap(), IpAddr::from(MDNS_IPV6)),
-                Mode::Any => {
-                    if let Some(v4) = &self.v4 {
-                        (v4, IpAddr::from(MDNS_IPV4))
-                    } else {
-                        (self.v6.as_ref().unwrap(), IpAddr::from(MDNS_IPV6))
-                    }
-                }
+            let v4 = (
+                self.v4.as_ref(),
+                IpAddr::from(MDNS_IPV4),
+                SendPath::DefaultV4,
+            );
+            let v6 = (
+                self.v6.as_ref(),
+                IpAddr::from(MDNS_IPV6),
+                SendPath::DefaultV6,
+            );
+            let (socket, addr, path) = match mode {
+                Mode::V4 => v4,
+                Mode::V6 => v6,
+                Mode::Any if v4.0.is_some() => v4,
+                Mode::Any => v6,
             };
-            if let Err(e) = socket.send_to(&bytes, (addr, MDNS_PORT)).await {
-                tracing::warn!("error sending mDNS: {}", e);
-            } else {
+            let socket = socket.unwrap();
+            let sent = socket.send_to(&bytes, (addr, MDNS_PORT)).await;
+            self.send_failures.report(path, sent.as_ref().map(|_| ()));
+            if sent.is_ok() {
                 tracing::debug!(
                     q = msg.queries.len(),
                     an = msg.answers.len(),
@@ -535,20 +587,10 @@ impl Sockets {
         // Send on all IPv4 interface-specific sockets
         let interfaces = self.interface_sockets_v4.read().unwrap().clone();
         for (addr, socket) in interfaces.iter() {
-            if let Err(e) = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
-                if self.send_failures_v4.failed(*addr, &e) {
-                    tracing::error!(
-                        "error sending mDNS on interface {}: {} (not repeated while it persists)",
-                        addr,
-                        e
-                    );
-                } else {
-                    tracing::debug!("error sending mDNS on interface {}: {}", addr, e);
-                }
-            } else {
-                if self.send_failures_v4.succeeded(*addr) {
-                    tracing::info!("sending mDNS on interface {} works again", addr);
-                }
+            let sent = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await;
+            self.send_failures
+                .report(SendPath::Interface(*addr), sent.as_ref().map(|_| ()));
+            if sent.is_ok() {
                 tracing::debug!(
                     addr = %addr,
                     q = msg.queries.len(),
@@ -561,9 +603,13 @@ impl Sockets {
             }
         }
 
-        if sent_count == 0 {
-            tracing::error!("failed to send mDNS on any IPv4 interface in multi-interface mode");
-        }
+        let none_sent = io::Error::other("every interface failed");
+        let round = if sent_count == 0 {
+            Err(&none_sent)
+        } else {
+            Ok(())
+        };
+        self.send_failures.report(SendPath::AllInterfaces, round);
     }
 }
 
@@ -576,13 +622,13 @@ pub enum Mode {
 
 #[cfg(test)]
 mod tests {
-    use super::SendFailures;
+    use super::{SendFailures, SendPath};
     use std::{io, net::Ipv4Addr};
 
     #[test]
     fn repeated_send_failures_are_reported_once() {
         let failures = SendFailures::default();
-        let tunnel = Ipv4Addr::new(10, 99, 99, 132);
+        let tunnel = SendPath::Interface(Ipv4Addr::new(10, 99, 99, 132));
         let enokey = || io::Error::from_raw_os_error(126);
 
         assert!(failures.failed(tunnel, &enokey()));
@@ -600,7 +646,29 @@ mod tests {
     fn interfaces_are_tracked_separately() {
         let failures = SendFailures::default();
         let error = io::Error::from_raw_os_error(126);
-        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 1), &error));
-        assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 2), &error));
+        assert!(failures.failed(SendPath::Interface(Ipv4Addr::new(10, 0, 0, 1)), &error));
+        assert!(failures.failed(SendPath::Interface(Ipv4Addr::new(10, 0, 0, 2)), &error));
+    }
+
+    #[test]
+    fn default_sockets_are_tracked_apart_from_interfaces() {
+        let failures = SendFailures::default();
+        // EHOSTUNREACH on macOS, as for a multicast send that Local Network
+        // privacy blocks
+        let unreachable = || io::Error::from_raw_os_error(65);
+
+        assert!(failures.failed(SendPath::DefaultV6, &unreachable()));
+        assert!(!failures.failed(SendPath::DefaultV6, &unreachable()));
+        assert!(failures.failed(SendPath::DefaultV4, &unreachable()));
+        assert!(failures.failed(SendPath::AllInterfaces, &unreachable()));
+        assert!(failures.failed(
+            SendPath::Interface(Ipv4Addr::new(10, 0, 0, 1)),
+            &unreachable()
+        ));
+
+        assert!(failures.succeeded(SendPath::DefaultV6));
+        assert!(!failures.succeeded(SendPath::DefaultV6));
+        // the others still fail
+        assert!(!failures.failed(SendPath::DefaultV4, &unreachable()));
     }
 }
